@@ -1,11 +1,7 @@
 'use strict';
 
 const net = require('net');
-
-/**
- * Minimal PostgreSQL wire protocol (v3) server for gist_db table mode.
- * Implements enough of the simple query flow for basic psql compatibility.
- */
+const crypto = require('crypto');
 
 function readCString(buf, offset) {
   let end = offset;
@@ -14,106 +10,71 @@ function readCString(buf, offset) {
   return { value: buf.slice(offset, end).toString('utf8'), offset: end + 1 };
 }
 
-function writeInt32(n) {
-  const b = Buffer.alloc(4);
-  b.writeInt32BE(n, 0);
-  return b;
-}
-function writeInt16(n) {
-  const b = Buffer.alloc(2);
-  b.writeInt16BE(n, 0);
-  return b;
-}
+function writeInt32(n) { const b = Buffer.alloc(4); b.writeInt32BE(n | 0, 0); return b; }
+function writeInt16(n) { const b = Buffer.alloc(2); b.writeInt16BE(n | 0, 0); return b; }
 
 function msg(type, payload) {
   const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || '');
   const len = Buffer.alloc(4);
   len.writeInt32BE(p.length + 4, 0);
-  return Buffer.concat([Buffer.from(type), len, p]);
-}
-
-function msgNoType(payload) {
-  const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || '');
-  const len = Buffer.alloc(4);
-  len.writeInt32BE(p.length + 4, 0);
+  if (type) return Buffer.concat([Buffer.from(type), len, p]);
   return Buffer.concat([len, p]);
 }
 
 function authenticationOk() { return msg('R', writeInt32(0)); }
+function authenticationCleartext() { return msg('R', writeInt32(3)); }
 function readyForQuery(status = 'I') { return msg('Z', Buffer.from(status)); }
 function parameterStatus(name, value) {
   return msg('S', Buffer.concat([Buffer.from(name, 'utf8'), Buffer.from([0]), Buffer.from(value, 'utf8'), Buffer.from([0])]));
 }
 function backendKeyData(pid, secret) { return msg('K', Buffer.concat([writeInt32(pid), writeInt32(secret)])); }
-
-function errorResponse(message, fields = {}) {
+function parseComplete() { return msg('1', Buffer.alloc(0)); }
+function bindComplete() { return msg('2', Buffer.alloc(0)); }
+function closeComplete() { return msg('3', Buffer.alloc(0)); }
+function noData() { return msg('n', Buffer.alloc(0)); }
+function emptyQueryResponse() { return msg('I', Buffer.alloc(0)); }
+function portalSuspended() { return msg('s', Buffer.alloc(0)); }
+function rowDescription(cols, rows) {
+  const bufs = [writeInt16(cols.length)];
+  for (const col of cols) {
+    bufs.push(Buffer.from(String(col), 'utf8'), Buffer.from([0]));
+    bufs.push(writeInt32(0)); // table oid
+    bufs.push(writeInt16(0)); // col attr num
+    bufs.push(writeInt32(25)); // text oid
+    bufs.push(writeInt16(-1)); // typlen
+    bufs.push(writeInt32(-1)); // typmod
+    bufs.push(writeInt16(0));  // text format
+  }
+  return msg('T', Buffer.concat(bufs));
+}
+function dataRow(rowObj, cols) {
+  const bufs = [writeInt16(cols.length)];
+  for (const col of cols) {
+    const val = rowObj && rowObj[col] != null ? String(rowObj[col]) : null;
+    if (val === null) {
+      bufs.push(writeInt32(-1));
+    } else {
+      const vb = Buffer.from(val, 'utf8');
+      bufs.push(writeInt32(vb.length), vb);
+    }
+  }
+  return msg('D', Buffer.concat(bufs));
+}
+function commandComplete(tag) { return msg('C', Buffer.concat([Buffer.from(String(tag), 'utf8'), Buffer.from([0])])); }
+function errorResponse(message) {
   const parts = [];
-  const sev = fields.S || 'ERROR';
-  const code = fields.C || 'XX000';
-  parts.push(Buffer.from('S'), Buffer.from(sev, 'utf8'), Buffer.from([0]));
-  parts.push(Buffer.from('V'), Buffer.from(sev, 'utf8'), Buffer.from([0]));
-  parts.push(Buffer.from('C'), Buffer.from(code, 'utf8'), Buffer.from([0]));
+  parts.push(Buffer.from('S'), Buffer.from('ERROR', 'utf8'), Buffer.from([0]));
+  parts.push(Buffer.from('C'), Buffer.from('XX000', 'utf8'), Buffer.from([0]));
   parts.push(Buffer.from('M'), Buffer.from(String(message), 'utf8'), Buffer.from([0]));
   parts.push(Buffer.from([0]));
   return msg('E', Buffer.concat(parts));
 }
-
-function commandComplete(tag) { return msg('C', Buffer.concat([Buffer.from(String(tag), 'utf8'), Buffer.from([0])])); }
-function emptyQueryResponse() { return msg('I', Buffer.alloc(0)); }
-
-function pgTypeForValue(v) {
-  if (v === null || v === undefined) return { oid: 25, size: -1 }; // text
-  if (typeof v === 'number' && Number.isInteger(v)) return { oid: 23, size: 4 }; // int4
-  if (typeof v === 'number') return { oid: 701, size: 8 }; // float8
-  if (typeof v === 'boolean') return { oid: 16, size: 1 }; // bool
-  if (typeof v === 'object') return { oid: 114, size: -1 }; // json
-  return { oid: 25, size: -1 }; // text
-}
-
-function formatPgValue(v, oid) {
-  if (v === null || v === undefined) return null;
-  if (oid === 16) return v ? 't' : 'f';
-  if (typeof v === 'object') return JSON.stringify(v);
-  return String(v);
-}
-
-function rowDescription(columns, sampleRows) {
-  // columns: array of names
-  const nfields = columns.length;
-  const bufs = [writeInt16(nfields)];
-  for (let i = 0; i < columns.length; i++) {
-    const name = columns[i];
-    // infer type from sample rows
-    let sample = null;
-    for (const r of (sampleRows || [])) { if (r && r[name] != null) { sample = r[name]; break; } }
-    const t = pgTypeForValue(sample);
-    bufs.push(Buffer.from(String(name), 'utf8'), Buffer.from([0]));
-    bufs.push(writeInt32(0)); // table oid
-    bufs.push(writeInt16(0)); // column attr
-    bufs.push(writeInt32(t.oid)); // type oid
-    bufs.push(writeInt16(t.size)); // type size
-    bufs.push(writeInt32(-1)); // type modifier
-    bufs.push(writeInt16(0)); // format code (text)
-  }
-  return msg('T', Buffer.concat(bufs));
-}
-
-function dataRow(rowObj, columns) {
-  const bufs = [writeInt16(columns.length)];
-  for (const col of columns) {
-    const val = rowObj ? rowObj[col] : null;
-    if (val === null || val === undefined) {
-      bufs.push(writeInt32(-1));
-    } else {
-      let sample = val;
-      const t = pgTypeForValue(sample);
-      const text = formatPgValue(val, t.oid);
-      const b = Buffer.from(text, 'utf8');
-      bufs.push(writeInt32(b.length));
-      bufs.push(b);
-    }
-  }
-  return msg('D', Buffer.concat(bufs));
+function noticeResponse(message) {
+  const parts = [];
+  parts.push(Buffer.from('S'), Buffer.from('NOTICE', 'utf8'), Buffer.from([0]));
+  parts.push(Buffer.from('M'), Buffer.from(String(message), 'utf8'), Buffer.from([0]));
+  parts.push(Buffer.from([0]));
+  return msg('N', Buffer.concat(parts));
 }
 
 function getColumnsFromRows(rows) {
@@ -127,87 +88,186 @@ function getColumnsFromRows(rows) {
   return cols;
 }
 
+function normalizeSql(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+
+async function tryCatalogQuery(engine, state, sql) {
+  const s = normalizeSql(sql);
+  if (/^select\s+pg_catalog\.version\(\s*\)/i.test(s) || /^select\s+version\(\s*\)/i.test(s)) {
+    return { rows: [{ version: 'PostgreSQL 14.0 (gistdb 0.2.0) on x86_64-linux, compatible subset' }] };
+  }
+  if (/^select\s+current_database\(\s*\)/i.test(s)) return { rows: [{ current_database: state.db || 'default' }] };
+  if (/^select\s+current_schema/i.test(s)) return { rows: [{ current_schema: 'public' }] };
+  if (/^select\s+(current_user|session_user|user)\b/i.test(s)) return { rows: [{ current_user: state.user || 'gistdb' }] };
+  if (/^show\s+server_version/i.test(s)) return { rows: [{ server_version: '14.0 (gistdb)' }] };
+  if (/^show\s+server_encoding/i.test(s)) return { rows: [{ server_encoding: 'UTF8' }] };
+  if (/^show\s+client_encoding/i.test(s)) return { rows: [{ client_encoding: 'UTF8' }] };
+  if (/^show\s+time\s*zone/i.test(s) || /^show\s+timezone/i.test(s)) return { rows: [{ TimeZone: 'UTC' }] };
+  if (/^show\s+date_style/i.test(s)) return { rows: [{ DateStyle: 'ISO, MDY' }] };
+  if (/^show\s+search_path/i.test(s)) return { rows: [{ search_path: '"$user", public' }] };
+  if (/^show\s+standard_conforming_strings/i.test(s)) return { rows: [{ standard_conforming_strings: 'on' }] };
+  if (/^show\s+is_superuser/i.test(s)) return { rows: [{ is_superuser: 'on' }] };
+  if (/^set\s+/i.test(s) || /^reset\s+/i.test(s) || /^discard\s+/i.test(s)) return { tag: 'SET', rows: null };
+  if (/^(begin|start\s+transaction)/i.test(s)) { state.txStatus = 'T'; return { tag: 'BEGIN', rows: null }; }
+  if (/^commit|^end\b/i.test(s)) { state.txStatus = 'I'; return { tag: 'COMMIT', rows: null }; }
+  if (/^rollback|^abort/i.test(s)) { state.txStatus = 'I'; return { tag: 'ROLLBACK', rows: null }; }
+  if (/^select\s+1(\s+as\s+\w+)?$/i.test(s)) {
+    const m = s.match(/^select\s+1\s+as\s+(\w+)/i);
+    const col = m ? m[1] : '?column?';
+    const row = {}; row[col] = 1;
+    return { rows: [row] };
+  }
+  // list tables via engine
+  if (/pg_catalog\.pg_tables/i.test(s.toLowerCase()) || /information_schema\.tables/i.test(s.toLowerCase())) {
+    let tables = [];
+    try { tables = await engine.exec({ mode: 'table', db: state.db, op: 'listTables' }); } catch (_) {}
+    const rows = (tables || []).map(t => ({ schemaname: 'public', tablename: t, table_schema: 'public', table_name: t, table_type: 'BASE TABLE' }));
+    return { rows };
+  }
+  if (/information_schema\.columns/i.test(s.toLowerCase()) || /pg_attribute/i.test(s.toLowerCase())) {
+    const m = s.match(/table_name\s*=\s*'([^']+)'/i);
+    if (m) {
+      try {
+        const schema = await engine.exec({ mode: 'table', db: state.db, op: 'describe', params: { table: m[1] } });
+        const rows = (schema.columns || []).map((c, i) => ({ table_name: m[1], column_name: c.name, ordinal_position: i + 1, data_type: c.type || 'text', is_nullable: c.notNull ? 'NO' : 'YES' }));
+        return { rows };
+      } catch (_) { return { rows: [] }; }
+    }
+    return { rows: [] };
+  }
+  return null;
+}
+
 function inferCommandTag(sql, result) {
-  const s = String(sql || '').trim().replace(/;+\s*$/, '');
-  const m = s.match(/^(\w+)/);
-  const cmd = m ? m[1].toUpperCase() : 'SELECT';
-  if (cmd === 'SELECT' || cmd === 'SHOW' || cmd === 'DESCRIBE') {
-    const n = Array.isArray(result) ? result.length : 0;
+  const s = String(sql || '').trim().toUpperCase();
+  if (s.startsWith('SELECT') || s.startsWith('WITH') || s.startsWith('TABLE') || s.startsWith('VALUES') || s.startsWith('SHOW')) {
+    const n = Array.isArray(result) ? result.length : (result && result.rows ? result.rows.length : 0);
     return `SELECT ${n}`;
   }
-  if (cmd === 'INSERT') {
-    const n = (typeof result === 'number') ? result : (result ? 1 : 0);
-    return `INSERT 0 ${n}`;
-  }
-  if (cmd === 'UPDATE') return `UPDATE ${typeof result === 'number' ? result : 0}`;
-  if (cmd === 'DELETE') return `DELETE ${typeof result === 'number' ? result : 0}`;
-  if (cmd === 'CREATE') {
-    if (/^CREATE\s+TABLE/i.test(s)) return 'CREATE TABLE';
-    return 'CREATE';
-  }
-  if (cmd === 'DROP') {
-    if (/^DROP\s+TABLE/i.test(s)) return 'DROP TABLE';
-    return 'DROP';
-  }
-  if (cmd === 'TRUNCATE') return 'TRUNCATE TABLE';
-  if (cmd === 'BEGIN') return 'BEGIN';
-  if (cmd === 'COMMIT') return 'COMMIT';
-  if (cmd === 'ROLLBACK') return 'ROLLBACK';
-  if (cmd === 'SET') return 'SET';
+  if (s.startsWith('INSERT')) return `INSERT 0 1`;
+  if (s.startsWith('UPDATE')) return `UPDATE 0`;
+  if (s.startsWith('DELETE')) return `DELETE 0`;
+  if (s.startsWith('CREATE TABLE')) return 'CREATE TABLE';
+  if (s.startsWith('DROP TABLE')) return 'DROP TABLE';
+  if (s.startsWith('BEGIN') || s.startsWith('START')) return 'BEGIN';
+  if (s.startsWith('COMMIT') || s.startsWith('END')) return 'COMMIT';
+  if (s.startsWith('ROLLBACK')) return 'ROLLBACK';
+  if (s.startsWith('SET')) return 'SET';
   return 'OK';
 }
 
+
+function evalSimpleExpr(expr) {
+  let e = String(expr || '').trim();
+  // strip outer parens
+  while (e.startsWith('(') && e.endsWith(')')) { const inner = e.slice(1,-1).trim(); if (inner) { e = inner; } else break; }
+  // cast: expr::type
+  const cast = e.match(/^(.+?)::([A-Za-z_ ]+)$/);
+  if (cast) { e = cast[1].trim(); }
+  if (/^null$/i.test(e)) return null;
+  if (/^true$/i.test(e)) return true;
+  if (/^false$/i.test(e)) return false;
+  if (/^-?\d+$/.test(e)) { const n = parseInt(e,10); return Number.isSafeInteger(n) ? n : e; }
+  if (/^-?\d+\.\d+$/.test(e)) return parseFloat(e);
+  const sm = e.match(/^'(.*)'$/s);
+  if (sm) return sm[1].replace(/''/g, "'");
+  // current_database(), current_user etc handled earlier, but just in case
+  return undefined; // unknown
+}
+
+function evalSimpleSelect(sql) {
+  const m = String(sql||'').match(/^select\s+(.+)$/is);
+  if (!m) return null;
+  let rest = m[1].trim();
+  // remove trailing semicolon
+  rest = rest.replace(/;\s*$/, '');
+  // split by comma at top level
+  const parts = [];
+  let cur='', depth=0, inSQ=false;
+  for (let i=0;i<rest.length;i++) {
+    const ch=rest[i];
+    if (ch==="'" ) { inSQ=!inSQ; cur+=ch; continue; }
+    if (!inSQ) { if(ch==='(') depth++; if(ch===')') depth--; if(ch===',' && depth===0){ parts.push(cur.trim()); cur=''; continue; } }
+    cur+=ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  const row = {};
+  for (let i=0;i<parts.length;i++) {
+    let p = parts[i];
+    // alias: expr AS name or expr name
+    let alias = null;
+    const am = p.match(/^(.+?)\s+as\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?$/is);
+    if (am) { p = am[1].trim(); alias = am[2]; }
+    else {
+      const am2 = p.match(/^(.+?)\s+\"?([A-Za-z_][A-Za-z0-9_]*)\"?$/is);
+      if (am2 && !/^'.*'$/.test(am2[1].trim()) && !/^-?\d/.test(am2[1].trim()) && !/^(true|false|null)$/i.test(am2[1].trim())) {
+        // be careful not to misparse - only if right side looks like simple alias and left is complex
+        // skip ambiguous
+      }
+    }
+    if (!alias) {
+      // derive from expression
+      const simple = p.replace(/::[A-Za-z_ ]+/g,'').trim();
+      const idm = simple.match(/^\"?([A-Za-z_][A-Za-z0-9_]*)\"?$/);
+      alias = idm ? idm[1] : '?column?';
+    }
+    const val = evalSimpleExpr(p);
+    if (val === undefined) return null; // can't evaluate - fall back to engine
+    row[alias] = val;
+  }
+  return { row };
+}
+async function executeSql(engine, state, sql, params = []) {
+  let trimmed = String(sql || '').trim();
+  if (!trimmed) return { empty: true };
+  // replace $1..$n
+  if (params && params.length) {
+    trimmed = trimmed.replace(/\$(\d+)/g, (_, n) => {
+      const idx = parseInt(n, 10) - 1;
+      if (idx < 0 || idx >= params.length) return 'NULL';
+      const v = params[idx];
+      if (v === null || v === undefined) return 'NULL';
+      if (typeof v === 'number' && isFinite(v)) return String(v);
+      if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+      if (typeof v === 'object') return `'${JSON.stringify(v).replace(/'/g, "''")}'`;
+      return `'${String(v).replace(/'/g, "''")}'`;
+    });
+  }
+  const catalog = await tryCatalogQuery(engine, state, trimmed);
+  if (catalog) {
+    return { rows: catalog.rows || null, tag: catalog.tag || inferCommandTag(trimmed, catalog.rows) };
+  }
+  // Simple SELECT without FROM - evaluate as literal row (params already substituted)
+  if (/^select\s+/i.test(trimmed) && !/\bfrom\b/i.test(trimmed) && !/\binto\b/i.test(trimmed)) {
+    const lit = evalSimpleSelect(trimmed);
+    if (lit) return { rows: [lit.row], tag: 'SELECT 1' };
+  }
+  const result = await engine.exec({ mode: 'table', db: state.db, op: 'query', sql: trimmed });
+  if (Array.isArray(result)) return { rows: result, tag: inferCommandTag(trimmed, result) };
+  if (result && Array.isArray(result.rows)) return { rows: result.rows, tag: inferCommandTag(trimmed, result.rows) };
+  return { rows: null, tag: inferCommandTag(trimmed, result) };
+}
+
 function splitSqlStatements(sql) {
-  // simple split on semicolons, respecting single quotes
   const out = [];
   let cur = '';
-  let inSQ = false;
+  let inSQ = false, inDQ = false, inLC = false, inBC = false, dollar = null;
   for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i];
-    if (ch === "'" && sql[i - 1] !== '\\') inSQ = !inSQ;
-    if (ch === ';' && !inSQ) { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+    const ch = sql[i], nx = sql[i + 1];
+    if (inLC) { if (ch === '\n') inLC = false; cur += ch; continue; }
+    if (inBC) { if (ch === '*' && nx === '/') { inBC = false; cur += '*/'; i++; continue; } cur += ch; continue; }
+    if (dollar) { if (sql.startsWith(dollar, i)) { cur += dollar; i += dollar.length - 1; dollar = null; continue; } cur += ch; continue; }
+    if (ch === "'" && !inDQ) { inSQ = !inSQ; cur += ch; continue; }
+    if (ch === '"' && !inSQ) { inDQ = !inDQ; cur += ch; continue; }
+    if (!inSQ && !inDQ) {
+      if (ch === '-' && nx === '-') { inLC = true; cur += ch; continue; }
+      if (ch === '/' && nx === '*') { inBC = true; cur += '/*'; i++; continue; }
+      if (ch === '$') { const m = sql.slice(i).match(/^\$[A-Za-z_0-9]*\$/); if (m) { dollar = m[0]; cur += dollar; i += dollar.length - 1; continue; } }
+      if (ch === ';') { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+    }
     cur += ch;
   }
   if (cur.trim()) out.push(cur.trim());
   return out;
-}
-
-async function executePgQuery(engine, dbName, sql) {
-  const trimmed = String(sql || '').trim();
-  if (!trimmed) return { empty: true };
-  // handle psql meta-like or simple set/select compatibility
-  if (/^\\/.test(trimmed)) {
-    return { error: 'psql meta-commands are not supported' };
-  }
-  if (/^(BEGIN|COMMIT|ROLLBACK|END)(\s|;|$)/i.test(trimmed)) {
-    return { tag: trimmed.split(/\s+/)[0].toUpperCase() === 'END' ? 'COMMIT' : trimmed.split(/\s+/)[0].toUpperCase(), rows: null };
-  }
-  if (/^SET\s+/i.test(trimmed)) {
-    return { tag: 'SET', rows: null };
-  }
-  if (/^SHOW\s+/i.test(trimmed)) {
-    // try engine query, fallback to simple handling
-  }
-  if (/^SELECT\s+version\s*\(\s*\)/i.test(trimmed)) {
-    return { rows: [{ version: 'gistdb 0.2.0 (PostgreSQL-compatible protocol subset)' }], tag: 'SELECT 1' };
-  }
-  if (/^SELECT\s+current_database\s*\(\s*\)/i.test(trimmed)) {
-    return { rows: [{ current_database: dbName || 'default' }], tag: 'SELECT 1' };
-  }
-  if (/^SELECT\s+current_user/i.test(trimmed)) {
-    return { rows: [{ current_user: 'gistdb' }], tag: 'SELECT 1' };
-  }
-  if (/^SELECT\s+1(\s+as\s+\w+)?\s*;?$/i.test(trimmed)) {
-    const m = trimmed.match(/^SELECT\s+1\s+as\s+(\w+)/i);
-    const col = m ? m[1] : '?column?';
-    const row = {}; row[col] = 1;
-    return { rows: [row], tag: 'SELECT 1' };
-  }
-  const result = await engine.exec({ mode: 'table', db: dbName, op: 'query', sql: trimmed });
-  if (Array.isArray(result)) {
-    return { rows: result, tag: inferCommandTag(trimmed, result) };
-  }
-  return { rows: null, tag: inferCommandTag(trimmed, result), result };
 }
 
 function startPgServer(engine, opts = {}) {
@@ -220,165 +280,270 @@ function startPgServer(engine, opts = {}) {
     socket.setNoDelay(true);
     let buffer = Buffer.alloc(0);
     let started = false;
-    let state = { db: defaultDb, user: '', authed: !serverAuth, pid: Math.floor(Math.random() * 100000), secret: Math.floor(Math.random() * 100000) };
+    const state = {
+      db: defaultDb, user: 'gistdb', authed: !serverAuth,
+      pid: process.pid & 0x7fffffff,
+      secret: crypto.randomInt(1, 0x7fffffff),
+      txStatus: 'I',
+      prepared: new Map(), // name -> { sql, paramOids }
+      portals: new Map(),  // name -> { sql, paramValues, resultFormats, rows, cols, cursor, tag, done }
+    };
 
-    const send = (buf) => { try { socket.write(buf); } catch (_) {} };
-    const sendError = (message, code = 'XX000') => { send(errorResponse(message, { C: code })); };
+    const send = (...bufs) => { try { for (const b of bufs) if (b) socket.write(b); } catch (_) {} };
+    const sendReady = () => send(readyForQuery(state.txStatus));
+    const sendErr = (message, code) => send(errorResponse(message));
 
-    const processStartup = () => {
+    const finishAuth = () => {
+      state.authed = true;
+      send(
+        authenticationOk(),
+        parameterStatus('server_version', '14.0 (gistdb)'),
+        parameterStatus('server_encoding', 'UTF8'),
+        parameterStatus('client_encoding', 'UTF8'),
+        parameterStatus('DateStyle', 'ISO, MDY'),
+        parameterStatus('TimeZone', 'UTC'),
+        parameterStatus('integer_datetimes', 'on'),
+        parameterStatus('standard_conforming_strings', 'on'),
+        parameterStatus('is_superuser', 'on'),
+        parameterStatus('session_authorization', state.user || 'gistdb'),
+        backendKeyData(state.pid, state.secret),
+        readyForQuery(state.txStatus),
+      );
+    };
+
+    const handleStartup = () => {
       if (buffer.length < 4) return false;
       const len = buffer.readInt32BE(0);
+      if (len < 8 || len > 10 * 1024 * 1024) { sendErr('bad startup packet'); try { socket.end(); } catch(_){} return true; }
       if (buffer.length < len) return false;
       const payload = buffer.slice(4, len);
       buffer = buffer.slice(len);
 
-      // SSL request?
       if (payload.length === 4) {
         const code = payload.readInt32BE(0);
-        if (code === 80877103) { // SSLRequest
-          // reject SSL
-          try { socket.write('N'); } catch (_) {}
-          return true; // wait for next startup
-        }
-        if (code === 80877104) { // GSSENCRequest
-          try { socket.write('N'); } catch (_) {}
-          return true;
-        }
-        if (code === 196608) { // CancelRequest
-          try { socket.end(); } catch (_) {}
-          return false;
-        }
+        if (code === 80877103 || code === 80877104) { try { socket.write('N'); } catch(_){} return true; } // SSL/GSS
+        if (code === 80877102) { try { socket.end(); } catch(_){} return true; } // CancelRequest
       }
-      // StartupMessage: protocol version + params
       if (payload.length >= 4) {
         const ver = payload.readInt32BE(0);
         if (ver === 196608 || (ver >> 16) === 3) {
-          // parse params
           let off = 4;
           while (off < payload.length) {
-            const r = readCString(payload, off);
-            if (!r) break;
-            const key = r.value; off = r.offset;
-            const r2 = readCString(payload, off);
-            if (!r2) break;
-            const val = r2.value; off = r2.offset;
-            if (key === '') break;
-            if (key === 'database' && val) state.db = val;
-            if (key === 'user' && val) state.user = val;
+            const k = readCString(payload, off); if (!k) break; off = k.offset;
+            const v = readCString(payload, off); if (!v) break; off = v.offset;
+            if (k.value === '') break;
+            if (k.value === 'database' && v.value) state.db = v.value;
+            if (k.value === 'user' && v.value) state.user = v.value;
           }
           started = true;
-          // auth
-          if (serverAuth) {
-            // request cleartext password (3)
-            send(msg('R', writeInt32(3)));
-          } else {
-            send(authenticationOk());
-            send(parameterStatus('server_version', '14.0 (gistdb)'));
-            send(parameterStatus('server_encoding', 'UTF8'));
-            send(parameterStatus('client_encoding', 'UTF8'));
-            send(parameterStatus('DateStyle', 'ISO, MDY'));
-            send(parameterStatus('TimeZone', 'UTC'));
-            send(parameterStatus('integer_datetimes', 'on'));
-            send(backendKeyData(state.pid, state.secret));
-            send(readyForQuery('I'));
-          }
+          if (serverAuth) send(authenticationCleartext());
+          else finishAuth();
           return true;
         }
       }
-      return false;
+      return true;
     };
 
-    const processMessages = async () => {
-      while (buffer.length >= 5) {
-        const type = String.fromCharCode(buffer[0]);
-        const len = buffer.readInt32BE(1);
-        if (buffer.length < 1 + len) return;
-        const payload = buffer.slice(5, 1 + len);
-        buffer = buffer.slice(1 + len);
-
-        if (!state.authed && serverAuth) {
-          if (type === 'p') { // PasswordMessage
-            const r = readCString(payload, 0);
-            const pw = r ? r.value : '';
-            if (pw === serverAuth) {
-              state.authed = true;
-              send(authenticationOk());
-              send(parameterStatus('server_version', '14.0 (gistdb)'));
-              send(parameterStatus('server_encoding', 'UTF8'));
-              send(parameterStatus('client_encoding', 'UTF8'));
-              send(parameterStatus('DateStyle', 'ISO, MDY'));
-              send(parameterStatus('TimeZone', 'UTC'));
-              send(parameterStatus('integer_datetimes', 'on'));
-              send(backendKeyData(state.pid, state.secret));
-              send(readyForQuery('I'));
-            } else {
-              sendError('password authentication failed', '28P01');
-              try { socket.end(); } catch (_) {}
-              return;
+    const handleSimpleQuery = async (sqlText) => {
+      const statements = splitSqlStatements(sqlText);
+      if (statements.length === 0) { send(emptyQueryResponse(), readyForQuery(state.txStatus)); return; }
+      for (const stmt of statements) {
+        try {
+          const res = await executeSql(engine, state, stmt);
+          if (res.empty) { send(emptyQueryResponse()); continue; }
+          if (Array.isArray(res.rows)) {
+            const cols = getColumnsFromRows(res.rows);
+            if (cols.length > 0) {
+              send(rowDescription(cols, res.rows));
+              for (const row of res.rows) send(dataRow(row, cols));
             }
-          } else if (type === 'X') {
-            try { socket.end(); } catch (_) {}
-            return;
+            send(commandComplete(res.tag || `SELECT ${res.rows.length}`));
           } else {
-            sendError('authentication required', '28000');
+            send(commandComplete(res.tag || 'OK'));
           }
-          continue;
+        } catch (err) {
+          if (state.txStatus === 'T') state.txStatus = 'E';
+          sendErr(err && err.message ? err.message : String(err));
+          break;
         }
+      }
+      send(readyForQuery(state.txStatus));
+    };
 
-        if (type === 'X') { try { socket.end(); } catch (_) {} return; }
-        if (type === 'Q') { // Simple Query
-          const r = readCString(payload, 0);
-          const sql = r ? r.value : '';
-          const statements = splitSqlStatements(sql);
-          if (statements.length === 0) {
-            send(emptyQueryResponse());
-            send(readyForQuery('I'));
-            continue;
-          }
+    const parseParse = (payload) => {
+      let off = 0;
+      const nameR = readCString(payload, off); if (!nameR) throw new Error('bad Parse'); off = nameR.offset;
+      const sqlR = readCString(payload, off); if (!sqlR) throw new Error('bad Parse'); off = sqlR.offset;
+      const nParams = payload.readInt16BE(off); off += 2;
+      const paramOids = [];
+      for (let i = 0; i < nParams; i++) { paramOids.push(payload.readInt32BE(off)); off += 4; }
+      state.prepared.set(nameR.value || '', { sql: sqlR.value, paramOids });
+      send(parseComplete());
+    };
+
+    const parseBind = (payload) => {
+      let off = 0;
+      const portalR = readCString(payload, off); if (!portalR) throw new Error('bad Bind'); off = portalR.offset;
+      const stmtR = readCString(payload, off); if (!stmtR) throw new Error('bad Bind'); off = stmtR.offset;
+      const stmt = state.prepared.get(stmtR.value || '');
+      if (!stmt) throw new Error(`prepared statement "${stmtR.value}" does not exist`);
+      const nParamFormats = payload.readInt16BE(off); off += 2;
+      const paramFormats = [];
+      for (let i = 0; i < nParamFormats; i++) { paramFormats.push(payload.readInt16BE(off)); off += 2; }
+      const nParams = payload.readInt16BE(off); off += 2;
+      const paramValues = [];
+      for (let i = 0; i < nParams; i++) {
+        const len = payload.readInt32BE(off); off += 4;
+        if (len === -1) { paramValues.push(null); continue; }
+        const raw = payload.slice(off, off + len); off += len;
+        const fmt = paramFormats[i] != null ? paramFormats[i] : (paramFormats.length === 1 ? paramFormats[0] : 0);
+        if (fmt === 0) {
+          paramValues.push(raw.toString('utf8'));
+        } else {
+          // binary basic
+          const oid = stmt.paramOids[i] || 0;
+          if (oid === 23 && raw.length === 4) paramValues.push(raw.readInt32BE(0));
+          else if (oid === 21 && raw.length === 2) paramValues.push(raw.readInt16BE(0));
+          else if (oid === 20 && raw.length === 8) paramValues.push(Number(raw.readBigInt64BE(0)));
+          else if (oid === 16 && raw.length === 1) paramValues.push(raw[0] !== 0);
+          else if (oid === 701 && raw.length === 8) paramValues.push(raw.readDoubleBE(0));
+          else if (oid === 700 && raw.length === 4) paramValues.push(raw.readFloatBE(0));
+          else paramValues.push(raw.toString('utf8'));
+        }
+      }
+      const nResultFormats = payload.readInt16BE(off); off += 2;
+      const resultFormats = [];
+      for (let i = 0; i < nResultFormats; i++) { resultFormats.push(payload.readInt16BE(off)); off += 2; }
+      state.portals.set(portalR.value || '', {
+        sql: stmt.sql, paramOids: stmt.paramOids, paramValues, resultFormats,
+        rows: null, cols: null, cursor: 0, tag: null, done: false,
+      });
+      send(bindComplete());
+    };
+
+    const describeTarget = async (kind, name) => {
+      if (kind === 'S') {
+        const stmt = state.prepared.get(name || '');
+        if (!stmt) { sendErr(`prepared statement "${name}" does not exist`); return; }
+        // parameter description
+        const pbufs = [writeInt16(stmt.paramOids.length)];
+        for (const oid of stmt.paramOids) pbufs.push(writeInt32(oid || 0));
+        send(msg('t', Buffer.concat(pbufs)));
+        // row description - try to infer
+        try {
+          const res = await executeSql(engine, state, stmt.sql, stmt.paramOids.map(() => null));
+          if (Array.isArray(res.rows) && res.rows.length >= 0) {
+            const cols = getColumnsFromRows(res.rows);
+            if (cols.length > 0) send(rowDescription(cols, res.rows));
+            else send(noData());
+          } else send(noData());
+        } catch (_) { send(noData()); }
+      } else if (kind === 'P') {
+        const portal = state.portals.get(name || '');
+        if (!portal) { sendErr(`portal "${name}" does not exist`); return; }
+        if (!portal.done && portal.rows == null) {
           try {
-            for (let i = 0; i < statements.length; i++) {
-              const stmt = statements[i];
-              const res = await executePgQuery(engine, state.db, stmt);
-              if (res.error) {
-                sendError(res.error, '42601');
-                break;
-              }
-              if (res.empty) {
-                send(emptyQueryResponse());
-                continue;
-              }
-              if (Array.isArray(res.rows)) {
-                const cols = getColumnsFromRows(res.rows);
-                if (cols.length === 0 && res.rows.length === 0) {
-                  // still send row description? better send with no cols unlikely
-                }
-                if (cols.length > 0) {
-                  send(rowDescription(cols, res.rows));
-                  for (const row of res.rows) send(dataRow(row, cols));
-                } else {
-                  // SELECT with 0 rows and unknown columns: send empty result with no RowDescription? psql tolerates
-                  // try to infer from "SELECT expr" - but unknown; just skip RowDescription
-                }
-                send(commandComplete(res.tag || `SELECT ${res.rows.length}`));
-              } else {
-                send(commandComplete(res.tag || 'OK'));
-              }
-            }
-          } catch (err) {
-            sendError(err && err.message ? err.message : String(err), 'XX000');
+            const res = await executeSql(engine, state, portal.sql, portal.paramValues);
+            if (Array.isArray(res.rows)) { portal.rows = res.rows; portal.cols = getColumnsFromRows(res.rows); portal.tag = res.tag || `SELECT ${res.rows.length}`; }
+            else { portal.rows = null; portal.tag = res.tag || 'OK'; portal.done = true; }
+          } catch (e) { portal.rows = null; portal.tag = 'OK'; portal.done = true; throw e; }
+        }
+        if (Array.isArray(portal.rows) && portal.cols && portal.cols.length > 0) send(rowDescription(portal.cols, portal.rows));
+        else send(noData());
+      }
+    };
+
+    const executePortal = async (name, maxRows) => {
+      const portal = state.portals.get(name || '');
+      if (!portal) { sendErr(`portal "${name}" does not exist`); return; }
+      if (!portal.done && portal.rows == null) {
+        const res = await executeSql(engine, state, portal.sql, portal.paramValues);
+        if (Array.isArray(res.rows)) { portal.rows = res.rows; portal.cols = getColumnsFromRows(res.rows); portal.tag = res.tag || `SELECT ${res.rows.length}`; }
+        else { portal.rows = null; portal.tag = res.tag || 'OK'; portal.done = true; }
+      }
+      if (Array.isArray(portal.rows)) {
+        const limit = maxRows > 0 ? maxRows : portal.rows.length - portal.cursor;
+        let sent = 0;
+        while (portal.cursor < portal.rows.length && sent < limit) {
+          send(dataRow(portal.rows[portal.cursor++], portal.cols || []));
+          sent++;
+        }
+        if (portal.cursor >= portal.rows.length) {
+          portal.done = true;
+          send(commandComplete(portal.tag || `SELECT ${portal.rows.length}`));
+        } else {
+          send(portalSuspended());
+        }
+      } else {
+        send(commandComplete(portal.tag || 'OK'));
+      }
+    };
+
+    const closeTarget = (kind, name) => {
+      if (kind === 'S') state.prepared.delete(name || '');
+      else if (kind === 'P') state.portals.delete(name || '');
+      send(closeComplete());
+    };
+
+    const processMessage = async (type, payload) => {
+      if (type === 'X') { try { socket.end(); } catch(_){} return false; }
+
+      if (!state.authed && serverAuth) {
+        if (type === 'p') {
+          const r = readCString(payload, 0);
+          const pw = r ? r.value : '';
+          if (pw === serverAuth) { finishAuth(); }
+          else { sendErr('password authentication failed'); try { socket.end(); } catch(_){} return false; }
+          return true;
+        }
+        sendErr('authentication required');
+        return true;
+      }
+
+      try {
+        switch (type) {
+          case 'Q': {
+            const r = readCString(payload, 0);
+            await handleSimpleQuery(r ? r.value : '');
+            return true;
           }
-          send(readyForQuery('I'));
-          continue;
+          case 'P': parseParse(payload); return true;
+          case 'B': parseBind(payload); return true;
+          case 'D': {
+            const kind = String.fromCharCode(payload[0] || 0);
+            const r = readCString(payload, 1);
+            await describeTarget(kind, r ? r.value : '');
+            return true;
+          }
+          case 'E': {
+            const r = readCString(payload, 0);
+            let maxRows = 0;
+            const off = r ? r.offset : 1;
+            if (payload.length >= off + 4) maxRows = payload.readInt32BE(off);
+            await executePortal(r ? r.value : '', maxRows);
+            return true;
+          }
+          case 'H': return true; // Flush
+          case 'S':
+            if (state.txStatus === 'E') state.txStatus = 'I';
+            send(readyForQuery(state.txStatus));
+            return true;
+          case 'C': {
+            const kind = String.fromCharCode(payload[0] || 0);
+            const r = readCString(payload, 1);
+            closeTarget(kind, r ? r.value : '');
+            return true;
+          }
+          case 'd': case 'c': case 'f':
+            sendErr('COPY not supported');
+            return true;
+          default:
+            return true;
         }
-        // Extended query protocol stubs - respond with minimal support/errors or close gracefully
-        if (type === 'P' || type === 'B' || type === 'D' || type === 'E' || type === 'H' || type === 'S' || type === 'C') {
-          // Parse/Bind/Describe/Execute/Flush/Sync/Close - not fully supported
-          // For Sync send ReadyForQuery; for others ignore or send notice/error on Execute?
-          if (type === 'S') { send(readyForQuery('I')); }
-          // accumulate - best effort: many clients won't use extended if simple works; but psql -c uses simple
-          continue;
-        }
-        // ignore unknown
+      } catch (err) {
+        if (state.txStatus === 'T') state.txStatus = 'E';
+        sendErr(err && err.message ? err.message : String(err));
+        return true;
       }
     };
 
@@ -389,26 +554,31 @@ function startPgServer(engine, opts = {}) {
       try {
         while (true) {
           if (!started) {
-            const consumed = processStartup();
-            if (!consumed) break;
+            const progressed = handleStartup();
+            if (!progressed) break;
             if (!started) continue;
             if (buffer.length === 0) break;
             continue;
           }
-          const before = buffer.length;
-          await processMessages();
-          if (buffer.length === before && buffer.length < 5) break;
-          if (buffer.length === before) break; // waiting for more data
+          if (buffer.length < 5) break;
+          const type = String.fromCharCode(buffer[0]);
+          const len = buffer.readInt32BE(1);
+          if (len < 4) { sendErr('invalid message length'); try { socket.end(); } catch(_){} break; }
+          if (buffer.length < 1 + len) break;
+          const payload = buffer.slice(5, 1 + len);
+          buffer = buffer.slice(1 + len);
+          const ok = await processMessage(type, payload);
+          if (!ok) break;
         }
+      } catch (e) {
+        try { sendErr(e && e.message ? e.message : String(e)); } catch (_) {}
       } finally {
         processing = false;
+        if (buffer.length > 0 && started) setImmediate(pump);
       }
     };
 
-    socket.on('data', (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      pump();
-    });
+    socket.on('data', (chunk) => { buffer = Buffer.concat([buffer, chunk]); pump(); });
     socket.on('error', () => {});
   });
 
