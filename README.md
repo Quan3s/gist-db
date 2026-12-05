@@ -20,6 +20,17 @@ Ngoài thư viện Node.js, `gist_db` còn có:
 
 > Lần tạo DB/gist đầu tiên và các thao tác ghi sẽ gọi API. Các lần đọc dữ liệu dùng raw URL.
 
+### Gộp lệnh ghi (write coalescing) — giảm số lần gọi GitHub API
+
+Các lệnh ghi đến cùng lúc (pipeline Redis, nhiều request dồn dập, batch insert...) được **gộp lại thành một PATCH `/gists/:id` duy nhất** thay vì mỗi lệnh một request:
+
+- Cửa sổ gộp mặc định **500ms** (`--write-delay <ms>` hoặc `GISTDB_WRITE_DELAY_MS`, đặt `0` để tắt).
+- Nhiều lần ghi cùng một file trong cửa sổ chỉ giữ nội dung mới nhất; nhiều file khác nhau được gộp vào cùng một payload `files`.
+- Ghi trong lúc một PATCH đang chạy sẽ được xếp vào batch kế tiếp (không mất dữ liệu).
+- Đọc (`get`, `readFile`...) sẽ tự `flush` các ghi đang chờ trước khi đọc để thấy dữ liệu mới nhất.
+- Ghi lỗi được retry (mặc định 2 lần) rồi báo qua `onWriteError` / log server; CLI và server `close()` luôn `flush` trước khi thoát.
+- Theo dõi hiệu quả: `client.writeStatsSnapshot()` (Node) hoặc `INFO` (Redis: các dòng `write_calls`, `write_batches`, `write_coalesced`, `write_pending`, `write_errors`).
+
 ## Kiến trúc lưu trữ
 
 - Mỗi "database" là **một Gist**.
@@ -112,7 +123,14 @@ Tuỳ chọn: `--host`, `--http-port` (mặc định 3010, env `GISTDB_HTTP_PORT
   - `POST /v1/table/:db/:op` (select/insert/update/delete/createTable/listTables/...)
   - Auth (nếu bật): header `Authorization: Bearer <secret>` hoặc `X-GistDB-Auth`
 - **Redis RESP protocol** (KV mode): `redis://host:6379` (tương thích `redis-cli`)
-  - Hỗ trợ các lệnh phổ biến: `PING`, `ECHO`, `AUTH`, `SELECT/USE`, `SET/GET/DEL/EXISTS/KEYS/TYPE/MGET/MSET/INCR/DECR/INCRBY/APPEND/STRLEN/EXPIRE/TTL/PERSIST/DBSIZE/FLUSHDB`, hash (`HSET/HMSET/HGET/HGETALL/HDEL/HEXISTS/HKEYS/HVALS`), list (`LPUSH/RPUSH/LRANGE/LLEN`), set (`SADD/SMEMBERS/SREM/SCARD`), `INFO/COMMAND/QUIT/HELLO`.
+  - RESP2 mặc định, hỗ trợ `HELLO 3` (subset RESP3: map cho `HGETALL`/`CONFIG GET`/`HELLO`, set cho `SMEMBERS`, double cho `ZSCORE`/`INCRBYFLOAT`).
+  - Commands: `PING`, `ECHO`, `AUTH`, `SELECT/USE`, `HELLO/RESET/CLIENT/COMMAND/CONFIG/INFO/TIME/LASTSAVE/ROLE/WAIT/MEMORY/ACL/CLUSTER/SLOWLOG/LATENCY/OBJECT`, `DBSIZE/FLUSHDB/FLUSHALL`, keyspace (`TYPE/KEYS/SCAN/RANDOMKEY/EXISTS/DEL/UNLINK/TOUCH/RENAME/RENAMENX/COPY/EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT/TTL/PTTL/EXPIRETIME/PEXPIRETIME/PERSIST`).
+  - Strings: `SET` (EX/PX/EXAT/PXAT/NX/XX/KEEPTTL/GET), `SETNX/SETEX/PSETEX/GET/GETDEL/GETSET/GETEX/MGET/MSET/MSETNX/INCR/DECR/INCRBY/DECRBY/INCRBYFLOAT/APPEND/STRLEN/GETRANGE/SUBSTR/SETRANGE`.
+  - Hashes: `HSET/HMSET/HSETNX/HGET/HMGET/HGETALL/HDEL/HEXISTS/HLEN/HKEYS/HVALS/HINCRBY/HINCRBYFLOAT/HRANDFIELD/HSCAN`.
+  - Lists: `LPUSH/RPUSH/LPUSHX/RPUSHX/LPOP/RPOP/LLEN/LRANGE/LINDEX/LSET/LREM/LTRIM/LINSERT/RPOPLPUSH/LMOVE/LPOS`.
+  - Sets: `SADD/SREM/SMEMBERS/SCARD/SISMEMBER/SMISMEMBER/SPOP/SRANDMEMBER/SINTER/SUNION/SDIFF/*STORE/SMOVE/SSCAN`.
+  - Sorted sets: `ZADD` (NX/XX/GT/LT/CH/INCR), `ZSCORE/ZCARD/ZREM/ZINCRBY/ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZREVRANGEBYSCORE/ZRANK/ZREVRANK/ZCOUNT/ZREMRANGEBYSCORE/ZREMRANGEBYRANK/ZPOPMIN/ZPOPMAX/ZSCAN`.
+  - `MULTI/EXEC/DISCARD/WATCH/UNWATCH` (queue theo connection), pipeline an toàn thứ tự (commands trên 1 connection chạy tuần tự).
   - Dùng với `redis-cli -h 127.0.0.1 -p 6379` (db logic có thể chọn qua `SELECT <name>`/`USE <name>`).
 - **PostgreSQL wire protocol v3** (Table/SQL mode, subset): `postgresql://host:5432/<db>` (tương thích `psql` cơ bản)
   - Hỗ trợ startup/auth cơ bản (trust hoặc cleartext password khi bật `--auth`), Simple Query protocol, trả về kết quả dạng bảng/command tag cho các câu SQL mà engine hỗ trợ (`SELECT/INSERT/UPDATE/DELETE/CREATE TABLE/DROP TABLE/SHOW TABLES/...`).
@@ -174,7 +192,7 @@ node gist_db/bin/gistdb.js --db mydb sql "SHOW TABLES"
 ```
 
 Lệnh chính: `server`, `kv <op> [args...]`, `table <op> [args...]`, `sql "<SQL>"`, `ping`, `info`.
-Tuỳ chọn: `--url/-u`, `--db`, `--mode`, `--token`, `--owner`, `--index-path`, `--auth`, `--format <table|redis|json|raw>`, `--json`, `--raw`.
+Tuỳ chọn: `--url/-u`, `--db`, `--mode`, `--token`, `--owner`, `--index-path`, `--auth`, `--format <table|redis|json|raw>`, `--json`, `--raw`, `--write-delay <ms>` (local/server, mặc định 500).
 
 - `--format table` (psql-like): in bảng dạng PostgreSQL `psql` cho kết quả dạng hàng/cột và command tag (INSERT/UPDATE/DELETE/CREATE TABLE...) khi phù hợp.
 - `--format redis`: in kết quả kiểu `redis-cli` (`OK`, `(integer) N`, `(nil)`, mảng đánh số...).
@@ -208,7 +226,7 @@ Chi tiết: xem `gist_db/go/gistdb/README.md` và `gist_db/go/example/`.
 
 ## Lưu ý & giới hạn
 
-- **Không phải ACID/transactional DB**: ghi là read-modify-write + PATCH gist (last-write-wins), concurrent writers có thể ghi đè nhau.
+- **Không phải ACID/transactional DB**: ghi là read-modify-write + PATCH gist (last-write-wins), concurrent writers có thể ghi đè nhau. Write coalescing chỉ gộp các ghi trong cùng process; nhiều process vẫn có thể đè nhau.
 - **Raw cache**: CDN có thể cache raw; mặc định `cacheBust=true` để giảm stale read.
 - **Kích thước**: phù hợp dữ liệu nhỏ/vừa (config, metadata, prototype), không thay thế Postgres/Redis thật cho workload lớn.
 - **Bảo mật**: bảo vệ `GITHUB_TOKEN` và `GISTDB_AUTH`; cân nhắc gitignore `.gistdb-index.json` nếu cần (đã có `gist_db/.gitignore`).

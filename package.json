@@ -1,6 +1,6 @@
 {
   "name": "gist-db",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A novel database using GitHub Gist as storage: table mode (PostgreSQL-like) and key/value mode (Redis-like). Reads via raw URLs to avoid GitHub API rate limits. Includes CLI, REST+TCP server, and Go client.",
   "main": "index.js",
   "type": "commonjs",

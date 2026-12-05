@@ -33,6 +33,8 @@ async function startServer(opts = {}) {
     owner: opts.owner || process.env.GITHUB_USER || process.env.GIST_OWNER,
     indexPath: opts.indexPath || process.env.GISTDB_INDEX_PATH,
     cacheBust: opts.cacheBust !== undefined ? opts.cacheBust : true,
+    writeDelayMs: opts.writeDelayMs !== undefined ? opts.writeDelayMs : process.env.GISTDB_WRITE_DELAY_MS,
+    onWriteError: (err) => console.error('[gist-db] write failed:', err && err.message ? err.message : err),
   };
   const engine = new GistDBEngine(engineOpts);
   const auth = opts.auth || process.env.GISTDB_AUTH || '';
@@ -81,6 +83,7 @@ async function startServer(opts = {}) {
   }
 
   return { engine, tcp: tcpInfo, http: httpInfo, redis: redisInfo, pg: pgInfo, close: async () => {
+    try { await engine.db.client.flushWrites(); } catch (e) { console.error('[gist-db] flush on close failed:', e && e.message ? e.message : e); }
     if (tcpInfo) await new Promise((r) => tcpInfo.server.close(r));
     if (httpInfo) await new Promise((r) => httpInfo.server.close(r));
     if (redisInfo) await new Promise((r) => redisInfo.server.close(r));
@@ -91,7 +94,8 @@ async function startServer(opts = {}) {
 async function main() {
   const args = parseArgs();
   if (args.help || args.h) {
-    console.log(`gist-db server\n\nUsage: node server/index.js [options]\n\nOptions:\n  --http-port <n>    HTTP/REST port (default 3010, env GISTDB_HTTP_PORT/PORT)\n  --tcp-port <n>     TCP JSON-line port (default 3011, env GISTDB_TCP_PORT)\n  --redis-port <n>   Redis RESP protocol port (default 6379, env GISTDB_REDIS_PORT)\n  --pg-port <n>      PostgreSQL wire protocol port (default 5432, env GISTDB_PG_PORT)\n  --host <addr>      Bind host (default 0.0.0.0)\n  --auth <secret>    Shared auth token for clients (env GISTDB_AUTH)\n  --token <gh>       GitHub token for gist writes (env GITHUB_TOKEN)\n  --owner <user>     GitHub owner (env GITHUB_USER)\n  --index-path <p>   Local gist index path (env GISTDB_INDEX_PATH)\n  --no-http          Disable HTTP server\n  --no-tcp           Disable TCP server\n  --no-redis         Disable Redis RESP server\n  --no-pg            Disable PostgreSQL protocol server\n  --help             Show help\n\nURLs/Protocols:\n  HTTP/REST:  http://host:3010/v1/command\n  TCP (JSONL): gistdb://host:3011  (send JSON lines)\n  Redis RESP:  redis://host:6379   (redis-cli compatible, KV mode)\n  PostgreSQL:  postgresql://host:5432/db (psql compatible, table/SQL mode)\n`);
+    console.log(`gist-db server\n\nUsage: node server/index.js [options]\n\nOptions:\n  --http-port <n>    HTTP/REST port (default 3010, env GISTDB_HTTP_PORT/PORT)\n  --tcp-port <n>     TCP JSON-line port (default 3011, env GISTDB_TCP_PORT)\n  --redis-port <n>   Redis RESP protocol port (default 6379, env GISTDB_REDIS_PORT)\n  --pg-port <n>      PostgreSQL wire protocol port (default 5432, env GISTDB_PG_PORT)\n  --host <addr>      Bind host (default 0.0.0.0)\n  --auth <secret>    Shared auth token for clients (env GISTDB_AUTH)\n  --token <gh>       GitHub token for gist writes (env GITHUB_TOKEN)\n  --owner <user>     GitHub owner (env GITHUB_USER)\n  --index-path <p>   Local gist index path (env GISTDB_INDEX_PATH)
+  --write-delay <ms> Coalesce writes within this window (default 500, env GISTDB_WRITE_DELAY_MS)\n  --no-http          Disable HTTP server\n  --no-tcp           Disable TCP server\n  --no-redis         Disable Redis RESP server\n  --no-pg            Disable PostgreSQL protocol server\n  --help             Show help\n\nURLs/Protocols:\n  HTTP/REST:  http://host:3010/v1/command\n  TCP (JSONL): gistdb://host:3011  (send JSON lines)\n  Redis RESP:  redis://host:6379   (redis-cli compatible, KV mode)\n  PostgreSQL:  postgresql://host:5432/db (psql compatible, table/SQL mode)\n`);
     return;
   }
   const info = await startServer({
@@ -104,6 +108,7 @@ async function main() {
     token: args.token,
     owner: args.owner,
     indexPath: args['index-path'],
+    writeDelayMs: args['write-delay'],
     http: args['no-http'] ? false : undefined,
     tcp: args['no-tcp'] ? false : undefined,
     redis: args['no-redis'] ? false : undefined,
@@ -114,6 +119,14 @@ async function main() {
   if (info.redis) console.log(`[gist-db] Redis RESP listening on ${info.redis.url}`);
   if (info.pg) console.log(`[gist-db] PostgreSQL listening on ${info.pg.url}`);
   console.log(`[gist-db] reads via gist raw URLs; writes via GitHub API`);
+  console.log(`[gist-db] write coalescing window: ${info.engine.db.client.writeDelayMs}ms`);
+
+  const shutdown = async () => {
+    try { await info.close(); } catch (e) { console.error('[gist-db] shutdown error:', e && e.message ? e.message : e); }
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 if (require.main === module) {

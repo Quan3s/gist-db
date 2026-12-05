@@ -93,7 +93,7 @@ function normalizeSql(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
 async function tryCatalogQuery(engine, state, sql) {
   const s = normalizeSql(sql);
   if (/^select\s+pg_catalog\.version\(\s*\)/i.test(s) || /^select\s+version\(\s*\)/i.test(s)) {
-    return { rows: [{ version: 'PostgreSQL 14.0 (gistdb 0.2.0) on x86_64-linux, compatible subset' }] };
+    return { rows: [{ version: 'PostgreSQL 14.0 (gistdb 0.3.0) on x86_64-linux, compatible subset' }] };
   }
   if (/^select\s+current_database\(\s*\)/i.test(s)) return { rows: [{ current_database: state.db || 'default' }] };
   if (/^select\s+current_schema/i.test(s)) return { rows: [{ current_schema: 'public' }] };

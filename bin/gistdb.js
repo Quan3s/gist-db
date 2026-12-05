@@ -63,6 +63,8 @@ Global options:
   --format <fmt>                  Output format: table (psql), redis, json, raw
   --json                          Print result as JSON (alias for --format json)
   --raw                           Print raw result (alias for --format raw)
+  --write-delay <ms>              Coalesce gist writes within this window (default 500,
+                                  env GISTDB_WRITE_DELAY_MS, 0 disables batching)
 
 Server options (for "server" command):
   --http-port <n>                 REST port (default 3010)
@@ -123,7 +125,10 @@ async function runLocal(mode, dbName, op, positionals, flags) {
   const owner = getOpt(flags, ['owner'], process.env.GITHUB_USER || process.env.GIST_OWNER);
   const indexPath = getOpt(flags, ['index-path'], process.env.GISTDB_INDEX_PATH);
   if (!dbName) throw new Error('--db is required in local mode');
-  const db = createGistDB({ token, owner, indexPath });
+  const writeDelayMs = getOpt(flags, ['write-delay', 'writeDelay'], process.env.GISTDB_WRITE_DELAY_MS);
+  const db = createGistDB({ token, owner, indexPath, writeDelayMs });
+
+  try {
 
   if (mode === 'kv') {
     const kv = db.kv(dbName);
@@ -177,6 +182,13 @@ async function runLocal(mode, dbName, op, positionals, flags) {
     throw new Error(`Unknown table op: ${op}`);
   }
   throw new Error(`Unknown mode: ${mode}`);
+  } finally {
+    // Flush coalesced gist writes before the process exits.
+    try { await db.client.flushWrites(); } catch (err) {
+      console.error('Warning: failed to flush pending gist writes:', err && err.message ? err.message : err);
+      process.exitCode = process.exitCode || 1;
+    }
+  }
 }
 
 async function runRemote(url, mode, dbName, op, positionals, flags, bodyExtra = {}) {
@@ -258,6 +270,7 @@ async function main() {
       token: flags.token,
       owner: flags.owner,
       indexPath: flags['index-path'],
+      writeDelayMs: flags['write-delay'],
       http: flags['no-http'] ? false : undefined,
       tcp: flags['no-tcp'] ? false : undefined,
       redis: flags['no-redis'] ? false : undefined,
@@ -268,6 +281,13 @@ async function main() {
     if (info.redis) console.log(`[gist-db] Redis RESP listening on ${info.redis.url} (redis-cli compatible)`);
     if (info.pg) console.log(`[gist-db] PostgreSQL listening on ${info.pg.url} (psql compatible)`);
     console.log(`[gist-db] reads via gist raw URLs; writes via GitHub API`);
+    console.log(`[gist-db] write coalescing window: ${info.engine.db.client.writeDelayMs}ms`);
+    const shutdown = async () => {
+      try { await info.close(); } catch (e) { console.error('[gist-db] shutdown error:', e && e.message ? e.message : e); }
+      process.exit(0);
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
     // keep process alive
     await new Promise(() => {});
     return;
